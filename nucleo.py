@@ -188,64 +188,124 @@ def salud():
 
 
 # ---------- actualización ----------
-def bajar(nombre):
-    # devuelve (código, None) o (None, error)
-    url = "https://api.github.com/repos/%s/contents/%s?ref=%s" % (C.GH_REPO, nombre, C.GH_BRANCH)
-    h = {"User-Agent": "pico", "Accept": "application/vnd.github.raw"}
+# Los archivos ya pesan más de 25 KB y, con la memoria fragmentada después de horas
+# prendida, no entran enteros en RAM. Por eso /update solo compara versiones (con el
+# sha de git, leyendo de a pedazos) y anota qué bajar; la descarga se hace al
+# arrancar, con la memoria limpia, y se escribe al archivo de a 1 KB.
+ACTUALIZAR = "actualizar.txt"
+ARCHIVOS = ("app.py", "nucleo.py")
+
+def _gh(url, raw=False):
+    h = {"User-Agent": "pico", "Accept": "application/vnd.github.raw" if raw else "application/json"}
     if C.GH_TOKEN:
         h["Authorization"] = "Bearer " + C.GH_TOKEN
-    r = http("GET", url, headers=h)
+    return http("GET", url, headers=h)
+
+def remoto():
+    # {nombre: (sha, tamaño)} de los archivos en GitHub; el árbol pesa ~2 KB
+    r = _gh("https://api.github.com/repos/%s/git/trees/%s" % (C.GH_REPO, C.GH_BRANCH))
     try:
         if r.status_code != 200:
-            return None, "%s: GitHub respondió %d" % (nombre, r.status_code)
-        src = r.text
+            raise OSError("GitHub respondió %d" % r.status_code)
+        arbol = r.json().get("tree", [])
     finally:
         r.close()
         gc.collect()
-    alimentar()
-    try:
-        compile(src, nombre, "exec")        # chequea sintaxis antes de instalar
-    except NameError:
-        pass                                # firmware sin compile(): se saltea
-    except SyntaxError as e:
-        return None, "%s: error de sintaxis, no lo instalé (%s)" % (nombre, e)
-    except Exception as e:
-        return None, "%s: no lo instalé (%r)" % (nombre, e)
-    gc.collect()
-    return src, None
+    return {x["path"]: (x["sha"], x.get("size", 0)) for x in arbol if x["path"] in ARCHIVOS}
 
-def igual(nombre, src):
+def sha_local(nombre):
+    # sha de git del archivo (el mismo que muestra GitHub), leyendo de a 1 KB
     try:
-        with open(nombre) as f:
-            return f.read() == src
-    except OSError:
-        return False
+        import hashlib
+        tam = os.stat(nombre)[6]
+        h = hashlib.sha1(("blob %d\0" % tam).encode())
+        with open(nombre, "rb") as f:
+            while True:
+                alimentar()
+                c = f.read(1024)
+                if not c:
+                    break
+                h.update(c)
+        return "".join("%02x" % b for b in h.digest())
+    except Exception:
+        return ""                           # no se pudo calcular: se baja igual
 
-def instalar(nombre, src):
+def update():
+    # /update: anota lo que cambió y devuelve la lista (vacía si está todo igual)
+    cambios = [n for n, (sha, _t) in remoto().items() if sha != sha_local(n)]
+    if cambios:
+        with open(ACTUALIZAR, "w") as f:
+            f.write(",".join(cambios))
+    return cambios
+
+def descargar(nombre, tam):
+    # baja el archivo a nombre_new.py de a 1 KB, sin tenerlo entero en memoria
     base = nombre[:-3]
-    with open(base + "_new.py", "w") as f:
-        f.write(src)
+    r = _gh("https://api.github.com/repos/%s/contents/%s?ref=%s" % (C.GH_REPO, nombre, C.GH_BRANCH), True)
+    n = 0
+    try:
+        if r.status_code != 200:
+            return "%s: GitHub respondió %d" % (nombre, r.status_code)
+        with open(base + "_new.py", "wb") as f:
+            while True:
+                alimentar()
+                c = r.raw.read(1024)
+                if not c:
+                    break
+                f.write(c)
+                n += len(c)
+    finally:
+        r.close()
+        gc.collect()
+    if tam and n != tam:
+        borrar(base + "_new.py")
+        return "%s: bajaron %d de %d bytes, no lo instalé" % (nombre, n, tam)
+    try:                                    # con la memoria limpia suele entrar
+        with open(base + "_new.py") as f:
+            compile(f.read(), nombre, "exec")
+    except SyntaxError as e:
+        borrar(base + "_new.py")
+        return "%s: error de sintaxis, no lo instalé (%s)" % (nombre, e)
+    except Exception:
+        pass                                # sin memoria para chequear: si falla, hay vuelta atrás
+    gc.collect()
     if existe(nombre):
         borrar(base + "_old.py")
         os.rename(nombre, base + "_old.py")
     os.rename(base + "_new.py", nombre)
+    if nombre == "nucleo.py":
+        with open(PRUEBA, "w") as f:       # main.py lo vigila en los próximos arranques
+            f.write("0")
+    return None
 
-def update():
-    # baja app.py y nucleo.py; instala solo lo que cambió. Devuelve (cambios, errores)
-    cambios, errores = [], []
-    for nombre in ("app.py", "nucleo.py"):
-        src, err = bajar(nombre)
+def actualizar_al_arrancar():
+    # corre antes de cargar app.py, con la memoria recién arrancada
+    if not existe(ACTUALIZAR):
+        return
+    with open(ACTUALIZAR) as f:
+        nombres = [n for n in f.read().split(",") if n in ARCHIVOS]
+    borrar(ACTUALIZAR)                      # una sola vez: si falla, no entra en un loop
+    try:
+        info = remoto()
+    except Exception as e:
+        send("No pude actualizar: %r" % e)
+        return
+    hechos, errores = [], []
+    for n in nombres:
+        try:
+            err = descargar(n, info.get(n, ("", 0))[1])
+        except Exception as e:
+            err = "%s: %r" % (n, e)
         if err:
             errores.append(err)
-        elif not igual(nombre, src):
-            instalar(nombre, src)
-            cambios.append(nombre)
-            if nombre == "nucleo.py":
-                with open(PRUEBA, "w") as f:   # main.py lo vigila en los próximos arranques
-                    f.write("0")
-        src = None
-        gc.collect()
-    return cambios, errores
+        else:
+            hechos.append(n)
+    txt = "\n".join(errores)
+    if hechos:
+        txt = "Instalado: %s" % ", ".join(hechos) + ("\n" + txt if txt else "")
+    send(txt or "No había nada para instalar")
+    if "nucleo.py" in hechos:               # el núcleo nuevo arranca recién al reiniciar
+        reiniciar("", "pedido")
 
 def rollback(nombre):
     base = nombre[:-3]
@@ -290,6 +350,7 @@ def main(wdt_arranque=None):
         print("tg init:", e)
 
     avisar_reinicio()
+    actualizar_al_arrancar()
     if wdt is None:                         # main.py viejo, sin watchdog propio
         arrancar_perro(machine.WDT(timeout=8000))
 
@@ -333,17 +394,16 @@ def main(wdt_arranque=None):
                     autorreinicio("Telegram falló %d veces seguidas (%s)" % (tg_fallos, ult_error))
             for c in cmds:
                 if c.startswith("/update"):
-                    send("Bajando de GitHub...")
                     try:
-                        cambios, errores = update()
+                        cambios = update()
                     except Exception as e:
-                        cambios, errores = [], [repr(e)]
-                    txt = "\n".join(errores)
+                        cambios = None
+                        send("No pude ver GitHub: %r" % e)
                     if cambios:
-                        reiniciar((txt + "\n" if txt else "") +
-                                  "Instalado: %s. Reiniciando" % ", ".join(cambios))
-                    else:
-                        send(txt or "Ya estaba todo actualizado")
+                        reiniciar("Para actualizar %s me reinicio y bajo los archivos" %
+                                  ", ".join(cambios))
+                    elif cambios is not None:
+                        send("Ya estaba todo actualizado")
                 elif c.startswith("/rollback"):
                     nombre = "nucleo.py" if "nucleo" in c else "app.py"
                     err = rollback(nombre)
