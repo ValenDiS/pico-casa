@@ -6,6 +6,9 @@
 #        titila si Hermes está online y juega Boca (fixture de ESPN)
 # - Telegram avisa solo cuando Hermes se cae o la PC se prende
 # - /tv: prende la TV Samsung por Wake-on-LAN
+# - Puente ADB para el Fire TV: Amazon bloquea que las apps del Fire TV usen su propio
+#   ADB; la app FTV Keeper se conecta acá (puerto 5555) y la Pico reenvía la conexión al
+#   ADB del mismo aparato, que así la ve como externa. Sirve para relanzar Shizuku.
 
 import network, socket, time, gc
 from machine import Pin
@@ -29,6 +32,9 @@ PC_FALLOS   = 4         # chequeos seguidos sin respuesta para darla por apagada
 BOCA_CADA   = 3600      # seg entre consultas del próximo partido
 ANUAL_CADA  = 3 * 3600  # seg entre consultas de la tabla anual
 TV_IP       = "192.168.0.5"   # TV Samsung (de su API se saca la MAC)
+ADB_PUERTO  = 5555      # puente ADB (FTV Keeper se conecta acá)
+ADB_DESCUBRIR = 5556    # FTV Keeper encuentra la Pico por broadcast UDP en este puerto
+ADB_INACTIVO = 100      # seg sin tráfico para cortar el puente (la 1ª vez hay que aceptar el cartel en la tele)
 # ====================================================
 
 led  = Pin("LED", Pin.OUT)
@@ -594,6 +600,100 @@ def tick_boca():
             gc.collect()
 
 
+# ---------- puente ADB (Fire TV) ----------
+puente = {"srv": None, "udp": None, "usos": 0, "ult": ""}
+
+def _sin_datos(e):
+    return e.args and e.args[0] in (11, 110, 116)   # EAGAIN / ETIMEDOUT
+
+def puente_abrir():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", ADB_PUERTO))
+    srv.listen(1)
+    srv.setblocking(False)
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(("0.0.0.0", ADB_DESCUBRIR))
+    udp.setblocking(False)
+    puente["srv"], puente["udp"] = srv, udp
+
+def puente_cerrar():
+    for k in ("srv", "udp"):
+        try:
+            puente[k].close()
+        except Exception:
+            pass
+        puente[k] = None
+
+def _mandar(sock, datos):
+    t0 = time.time()
+    while datos:
+        try:
+            n = sock.send(datos)
+            datos = datos[n:]
+        except OSError as e:
+            if not _sin_datos(e) or time.time() - t0 > 10:
+                raise
+            time.sleep_ms(5)
+
+def _pasar(desde, hacia):
+    try:
+        d = desde.recv(2048)
+    except OSError as e:
+        if _sin_datos(e):
+            return 0
+        raise
+    if not d:
+        raise OSError(-1)         # el otro lado cerró
+    _mandar(hacia, d)
+    return len(d)
+
+def puente_relay(cli, ip):
+    # reenvía la conexión al ADB del mismo aparato que se conectó
+    up = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        up.settimeout(5)
+        up.connect(socket.getaddrinfo(ip, ADB_PUERTO)[0][-1])
+        up.setblocking(False)
+        cli.setblocking(False)
+        ult = time.time()
+        while time.time() - ult < ADB_INACTIVO:
+            alimentar()
+            if _pasar(cli, up) + _pasar(up, cli):
+                ult = time.time()
+            else:
+                time.sleep_ms(5)
+        puente["ult"] = "%s: cortado por inactividad" % ip
+    except OSError as e:
+        puente["ult"] = "%s: ok" % ip if e.args and e.args[0] == -1 else "%s: %r" % (ip, e)
+    finally:
+        for s in (up, cli):
+            try:
+                s.close()
+            except Exception:
+                pass
+        gc.collect()
+
+def tick_puente():
+    if puente["srv"] is None:
+        if not wlan.isconnected():
+            return
+        puente_abrir()
+    try:                          # descubrimiento: responde a FTV Keeper
+        d, quien = puente["udp"].recvfrom(32)
+        if d == b"FTVKEEPER?":
+            puente["udp"].sendto(b"FTVKEEPER!", quien)
+    except OSError:
+        pass
+    try:
+        cli, quien = puente["srv"].accept()
+    except OSError:
+        return
+    puente["usos"] += 1
+    ip = quien[0]
+    puente_relay(cli, ip)
+
+
 # ---------- interfaz con main.py ----------
 def setup(send):
     global _send
@@ -615,9 +715,11 @@ def comando(cmd):
             txt += "\n\nÚltimos errores:\n" + "\n".join("%s: %s" % kv for kv in errores.items())
         return txt
     if cmd.startswith("/estado"):
-        return "PC: %s\nHermes: %s" % (
+        return "PC: %s\nHermes: %s\nPuente Fire TV: %s (%d usos%s)" % (
             "Prendida ✅" if pc_on else "Apagada",
-            "Online ✅" if hermes_on else "Caído ❌")
+            "Online ✅" if hermes_on else "Caído ❌",
+            "escuchando" if puente["srv"] else "cerrado", puente["usos"],
+            ", último " + puente["ult"] if puente["ult"] else "")
     if cmd.startswith("/boca"):
         if boca["proximos"] is None:              # recién arrancada: se carga ahora
             boca["ult_prox"] = time.time()
@@ -655,6 +757,11 @@ def tick():                       # main.py lo llama cada ~0,5 s
     if now - t_b >= 60:
         t_b = now
         seguro(tick_boca)
+    try:
+        tick_puente()
+    except Exception as e:
+        errores["puente"] = repr(e)
+        puente_cerrar()           # se vuelve a abrir en el próximo tick
 
     if not hermes_on:             # Hermes caído: siempre apagado
         led.value(0)
