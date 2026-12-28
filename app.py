@@ -6,6 +6,8 @@
 #        titila si Hermes está online y juega Boca (fixture de ESPN)
 # - Telegram avisa solo cuando Hermes se cae o la PC se prende
 # - /tv: prende la TV Samsung por Wake-on-LAN
+# - /consola: prende la PC y la TV, y le avisa a la PC que abra Steam Big Picture solo en la TV
+#   (el programa "Modo Consola" de la PC pregunta por UDP si hay un pedido)
 # - Puente ADB para el Fire TV: Amazon bloquea que las apps del Fire TV usen su propio
 #   ADB; la app FTV Keeper se conecta acá (puerto 5555) y la Pico reenvía la conexión al
 #   ADB del mismo aparato, que así la ve como externa. Sirve para relanzar Shizuku.
@@ -31,9 +33,10 @@ PC_CADA     = 15        # seg entre chequeos de la PC
 PC_FALLOS   = 4         # chequeos seguidos sin respuesta para darla por apagada (~1 min)
 BOCA_CADA   = 3600      # seg entre consultas del próximo partido
 ANUAL_CADA  = 3 * 3600  # seg entre consultas de la tabla anual
-TV_IP       = "192.168.0.5"   # TV Samsung (de su API se saca la MAC)
+TV_IP       = "192.168.0.4"   # TV Samsung (de su API se saca la MAC)
 ADB_PUERTO  = 5555      # puente ADB (FTV Keeper se conecta acá)
 ADB_DESCUBRIR = 5556    # FTV Keeper encuentra la Pico por broadcast UDP en este puerto
+CONSOLA_SEG = 300       # seg que espera a que la PC arranque y tome el pedido de /consola
 ADB_INACTIVO = 100      # seg sin tráfico para cortar el puente (la 1ª vez hay que aceptar el cartel en la tele)
 # ====================================================
 
@@ -192,6 +195,35 @@ def tv_mac():
             pass
         return mac
     return ""
+
+
+# ---------- modo consola ----------
+consola = {"hasta": 0, "ult": 0}      # hasta: vence el pedido; ult: último Wake-on-LAN
+
+def consola_despertar():
+    consola["ult"] = time.time()
+    wol()
+    mac = tv_mac()
+    if mac:
+        wol(mac)
+
+def consola_udp(d, quien):
+    # la PC manda CONSOLA? cada pocos segundos; con un pedido pendiente se responde CONSOLA!
+    if d == b"CONSOLA?":
+        pendiente = time.time() < consola["hasta"]
+        puente["udp"].sendto(b"CONSOLA!" if pendiente else b"CONSOLA-", quien)
+    elif d == b"CONSOLA OK" and consola["hasta"]:
+        consola["hasta"] = 0
+        _send("La PC está entrando en modo consola 🎮")
+
+def tick_consola():
+    if not consola["hasta"]:
+        return
+    if time.time() >= consola["hasta"]:
+        consola["hasta"] = 0
+        _send("La PC no respondió al modo consola ❌")
+    elif time.time() - consola["ult"] >= 10:      # insiste hasta que la PC conteste
+        consola_despertar()
 
 
 # ---------- Hermes ----------
@@ -683,6 +715,8 @@ def tick_puente():
         d, quien = puente["udp"].recvfrom(32)
         if d == b"FTVKEEPER?":
             puente["udp"].sendto(b"FTVKEEPER!", quien)
+        else:
+            consola_udp(d, quien)
     except OSError:
         pass
     try:
@@ -709,6 +743,10 @@ def comando(cmd):
             return "No tengo la MAC de la TV: mandá /tv una vez con la TV prendida"
         wol(mac)
         return "Prendiendo la TV 📺"
+    if cmd.startswith("/consola"):
+        consola["hasta"] = time.time() + CONSOLA_SEG
+        consola_despertar()
+        return "Prendiendo la PC y la TV 🎮"
     if cmd.startswith("/log"):
         txt = "Caídas de Hermes:\n" + ("\n".join(registro) or "Ninguna desde el último reinicio")
         if errores:
@@ -762,6 +800,7 @@ def tick():                       # main.py lo llama cada ~0,5 s
     except Exception as e:
         errores["puente"] = repr(e)
         puente_cerrar()           # se vuelve a abrir en el próximo tick
+    seguro(tick_consola)
 
     if not hermes_on:             # Hermes caído: siempre apagado
         led.value(0)
